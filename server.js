@@ -49,6 +49,15 @@ function event(name, m) {
   return JSON.stringify({ id: m.id, time: Math.floor(m.t / 1000), event: "message", topic: name, message: m.text });
 }
 
+function publish(name, c, text) {
+  const m = { id: Date.now().toString(36) + (counter++).toString(36), t: Date.now(), text };
+  c.msgs.push(m);
+  if (c.msgs.length > KEEP_MAX) c.msgs.shift();
+  const line = event(name, m);
+  for (const s of c.subs) wsSend(s, line);
+  return line;
+}
+
 // ---- tiny websocket implementation (text frames only) ----
 function wsSend(sock, text) {
   const payload = Buffer.from(text);
@@ -157,7 +166,7 @@ const VIEW_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" co
 <style>body{background:#0e0818;color:#eee;font:14px system-ui,sans-serif;margin:0;padding:16px}
 h1{font-size:16px;color:#be82ff;margin:0 0 4px}#on{color:#9a78c8;margin-bottom:12px;font-size:13px}
 .m{padding:3px 0;border-bottom:1px solid #1d1230}.t{color:#7a5aa8;font-size:11px;margin-right:6px}.n{color:#c9a0ff;font-weight:600}</style>
-<h1>RISK CHAT</h1><div id="on"></div><div id="log"></div>
+<h1>RISK CHAT</h1><div id="on"></div><div id="log"></div><form id="f" style="position:sticky;bottom:0;background:#0e0818;padding:10px 0 0;display:flex;gap:8px"><input id="i" autocomplete="off" maxlength="200" placeholder="type as owner and press enter" style="flex:1;background:#1d1230;color:#eee;border:1px solid #4a2a7a;border-radius:6px;padding:10px;font-size:14px"><button style="background:#7a3ae0;color:#fff;border:0;border-radius:6px;padding:0 16px">send</button></form>
 <script>
 const key=new URLSearchParams(location.search).get("key")||"";
 async function tick(){try{const r=await fetch("/view/data?key="+encodeURIComponent(key));if(!r.ok){document.getElementById("on").textContent="wrong key";return}
@@ -166,6 +175,8 @@ const l=document.getElementById("log");const stick=innerHeight+scrollY>=document
 for(const m of d.messages){const e=document.createElement("div");e.className="m";const t=document.createElement("span");t.className="t";t.textContent=new Date(m.t).toLocaleTimeString();
 const n=document.createElement("span");n.className="n";n.textContent=m.n+": ";e.append(t,n,document.createTextNode(m.text));l.append(e)}
 if(stick)scrollTo(0,document.body.scrollHeight)}catch(e){}}
+document.getElementById("f").onsubmit=async e=>{e.preventDefault();const i=document.getElementById("i"),t=i.value.trim();if(!t)return;i.value="";
+await fetch("/view/send?key="+encodeURIComponent(key),{method:"POST",body:t});tick()};
 tick();setInterval(tick,3000);
 </script>`;
 
@@ -179,6 +190,30 @@ const server = http.createServer((req, res) => {
     if (!VIEW_KEY || u.searchParams.get("key") !== VIEW_KEY) {
       res.writeHead(403);
       return res.end("forbidden");
+    }
+    if (u.pathname === "/view/send" && req.method === "POST") {
+      if (limited(clientIp(req))) {
+        res.writeHead(429);
+        return res.end();
+      }
+      const chunks = [];
+      let size = 0;
+      req.on("data", (d) => {
+        size += d.length;
+        if (size <= 1024) chunks.push(d);
+      });
+      req.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8").trim().slice(0, 200);
+        const c2 = chan("riskpurplerisk");
+        if (!text || !c2) {
+          res.writeHead(400);
+          return res.end();
+        }
+        publish("riskpurplerisk", c2, JSON.stringify({ k: "m", u: 1, n: process.env.OWNER_NAME || "owner", j: "web", t: text }));
+        res.writeHead(200);
+        res.end("ok");
+      });
+      return;
     }
     if (u.pathname === "/view/data") {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -213,11 +248,7 @@ const server = http.createServer((req, res) => {
         res.writeHead(size ? 413 : 400);
         return res.end();
       }
-      const m = { id: Date.now().toString(36) + (counter++).toString(36), t: Date.now(), text: Buffer.concat(chunks).toString("utf8") };
-      c.msgs.push(m);
-      if (c.msgs.length > KEEP_MAX) c.msgs.shift();
-      const line = event(p.name, m);
-      for (const s of c.subs) wsSend(s, line);
+      const line = publish(p.name, c, Buffer.concat(chunks).toString("utf8"));
       res.writeHead(200, { "content-type": "application/json" });
       res.end(line);
     });
