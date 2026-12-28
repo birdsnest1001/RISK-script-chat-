@@ -1,0 +1,216 @@
+// risk relay: tiny message relay, no dependencies. speaks the same small API as ntfy.sh
+//   POST /<channel>                 body = message text            -> broadcast to everyone on the channel
+//   GET  /<channel>/json?poll=1&since=<id|90s>                     -> recent messages (newline separated json)
+//   WS   /<channel>/ws?since=90s                                   -> live stream of messages
+const http = require("http");
+const crypto = require("crypto");
+
+const PORT = process.env.PORT || 8080;
+const KEEP_MS = 10 * 60 * 1000; // how long a message stays available for late joiners
+const KEEP_MAX = 300; // max stored messages per channel
+const MAX_BODY = 2048; // bytes per message
+const POSTS_PER_10S = 40; // per IP
+const MAX_CHANNELS = 500;
+
+const channels = new Map(); // name -> { msgs: [], subs: Set<socket> }
+let counter = 0;
+
+function chan(name) {
+  let c = channels.get(name);
+  if (!c) {
+    if (channels.size >= MAX_CHANNELS) return null;
+    c = { msgs: [], subs: new Set() };
+    channels.set(name, c);
+  }
+  return c;
+}
+
+function parseSince(v, c) {
+  if (!v) return 0;
+  const m = /^(\d+)([smh])$/.exec(v);
+  if (m) {
+    const mult = { s: 1000, m: 60000, h: 3600000 }[m[2]];
+    return Date.now() - Number(m[1]) * mult;
+  }
+  const hit = c.msgs.find((x) => x.id === v);
+  return hit ? hit.t : 0;
+}
+
+function recent(c, since, afterId) {
+  let list = c.msgs.filter((x) => x.t > since);
+  if (afterId) {
+    const i = c.msgs.findIndex((x) => x.id === afterId);
+    if (i >= 0) list = c.msgs.slice(i + 1);
+  }
+  return list;
+}
+
+function event(name, m) {
+  return JSON.stringify({ id: m.id, time: Math.floor(m.t / 1000), event: "message", topic: name, message: m.text });
+}
+
+// ---- tiny websocket implementation (text frames only) ----
+function wsSend(sock, text) {
+  const payload = Buffer.from(text);
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    return;
+  }
+  sock.write(Buffer.concat([header, payload]));
+}
+
+function wsControl(sock, opcode, data) {
+  data = data || Buffer.alloc(0);
+  sock.write(Buffer.concat([Buffer.from([0x80 | opcode, data.length]), data]));
+}
+
+function handleFrames(sock, buf, onClose) {
+  // we only care about close / ping from clients; ignore everything else
+  while (buf.length >= 2) {
+    const opcode = buf[0] & 0x0f;
+    let len = buf[1] & 0x7f;
+    let off = 2;
+    if (len === 126) {
+      if (buf.length < 4) return buf;
+      len = buf.readUInt16BE(2);
+      off = 4;
+    } else if (len === 127) {
+      onClose();
+      return Buffer.alloc(0);
+    }
+    const masked = (buf[1] & 0x80) !== 0;
+    const total = off + (masked ? 4 : 0) + len;
+    if (buf.length < total) return buf;
+    let data = buf.slice(off + (masked ? 4 : 0), total);
+    if (masked) {
+      const key = buf.slice(off, off + 4);
+      data = Buffer.from(data.map((b, i) => b ^ key[i % 4]));
+    }
+    if (opcode === 0x8) {
+      onClose();
+      return Buffer.alloc(0);
+    }
+    if (opcode === 0x9) wsControl(sock, 0xa, data);
+    buf = buf.slice(total);
+  }
+  return buf;
+}
+
+// ---- rate limit ----
+const hits = new Map();
+function limited(ip) {
+  const now = Date.now();
+  const arr = (hits.get(ip) || []).filter((t) => now - t < 10000);
+  arr.push(now);
+  hits.set(ip, arr);
+  return arr.length > POSTS_PER_10S;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, arr] of hits) if (!arr.some((t) => now - t < 10000)) hits.delete(ip);
+  for (const [name, c] of channels) {
+    c.msgs = c.msgs.filter((m) => now - m.t < KEEP_MS);
+    if (!c.msgs.length && !c.subs.size) channels.delete(name);
+  }
+}, 30000);
+
+function clientIp(req) {
+  return (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+}
+
+function parseUrl(req) {
+  const u = new URL(req.url, "http://x");
+  const parts = u.pathname.split("/").filter(Boolean);
+  const name = parts[0] || "";
+  if (!/^[a-z0-9_-]{1,60}$/i.test(name)) return null;
+  return { name: name.toLowerCase(), rest: parts[1] || "", q: u.searchParams };
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/" || req.url === "/health") {
+    res.writeHead(200, { "content-type": "text/plain" });
+    return res.end("risk relay ok\n");
+  }
+  const p = parseUrl(req);
+  if (!p) {
+    res.writeHead(404);
+    return res.end();
+  }
+  const c = chan(p.name);
+  if (!c) {
+    res.writeHead(503);
+    return res.end();
+  }
+  if (req.method === "POST" || req.method === "PUT") {
+    if (limited(clientIp(req))) {
+      res.writeHead(429);
+      return res.end("slow down");
+    }
+    const chunks = [];
+    let size = 0;
+    req.on("data", (d) => {
+      size += d.length;
+      if (size <= MAX_BODY) chunks.push(d);
+    });
+    req.on("end", () => {
+      if (size > MAX_BODY || size === 0) {
+        res.writeHead(size ? 413 : 400);
+        return res.end();
+      }
+      const m = { id: Date.now().toString(36) + (counter++).toString(36), t: Date.now(), text: Buffer.concat(chunks).toString("utf8") };
+      c.msgs.push(m);
+      if (c.msgs.length > KEEP_MAX) c.msgs.shift();
+      const line = event(p.name, m);
+      for (const s of c.subs) wsSend(s, line);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(line);
+    });
+    return;
+  }
+  if (req.method === "GET" && p.rest === "json") {
+    const since = parseSince(p.q.get("since"), c);
+    const after = c.msgs.some((x) => x.id === p.q.get("since")) ? p.q.get("since") : null;
+    const list = recent(c, since, after);
+    res.writeHead(200, { "content-type": "application/x-ndjson" });
+    return res.end(list.map((m) => event(p.name, m)).join("\n") + (list.length ? "\n" : ""));
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+server.on("upgrade", (req, sock) => {
+  const p = parseUrl(req);
+  const key = req.headers["sec-websocket-key"];
+  if (!p || p.rest !== "ws" || !key) return sock.destroy();
+  const c = chan(p.name);
+  if (!c) return sock.destroy();
+  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  c.subs.add(sock);
+  const since = parseSince(p.q.get("since"), c);
+  for (const m of recent(c, since)) wsSend(sock, event(p.name, m));
+  let buf = Buffer.alloc(0);
+  const close = () => {
+    c.subs.delete(sock);
+    sock.destroy();
+  };
+  sock.on("data", (d) => {
+    buf = handleFrames(sock, Buffer.concat([buf, d]), close);
+  });
+  sock.on("error", close);
+  sock.on("close", () => c.subs.delete(sock));
+  const ping = setInterval(() => {
+    if (sock.destroyed) return clearInterval(ping);
+    wsControl(sock, 0x9);
+  }, 25000);
+  sock.on("close", () => clearInterval(ping));
+});
+
+server.listen(PORT, () => console.log("risk relay listening on " + PORT));
