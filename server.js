@@ -133,10 +133,59 @@ function parseUrl(req) {
   return { name: name.toLowerCase(), rest: parts[1] || "", q: u.searchParams };
 }
 
+
+// ---- private viewer: open /view?key=YOUR_VIEW_KEY in a browser ----
+const VIEW_KEY = process.env.VIEW_KEY || "";
+function viewData() {
+  const c = channels.get("riskpurplerisk");
+  const now = Date.now();
+  const online = new Map();
+  const messages = [];
+  if (c) {
+    for (const m of c.msgs) {
+      let d;
+      try { d = JSON.parse(m.text); } catch (e) { continue; }
+      if (!d || !d.u) continue;
+      if (now - m.t < 80000) online.set(d.u, String(d.n || d.u));
+      if (d.k === "m") messages.push({ t: m.t, n: String(d.n || d.u), text: String(d.t || "") });
+    }
+  }
+  return { online: [...online.values()], messages: messages.slice(-200) };
+}
+const VIEW_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>risk chat</title>
+<style>body{background:#0e0818;color:#eee;font:14px system-ui,sans-serif;margin:0;padding:16px}
+h1{font-size:16px;color:#be82ff;margin:0 0 4px}#on{color:#9a78c8;margin-bottom:12px;font-size:13px}
+.m{padding:3px 0;border-bottom:1px solid #1d1230}.t{color:#7a5aa8;font-size:11px;margin-right:6px}.n{color:#c9a0ff;font-weight:600}</style>
+<h1>RISK CHAT</h1><div id="on"></div><div id="log"></div>
+<script>
+const key=new URLSearchParams(location.search).get("key")||"";
+async function tick(){try{const r=await fetch("/view/data?key="+encodeURIComponent(key));if(!r.ok){document.getElementById("on").textContent="wrong key";return}
+const d=await r.json();document.getElementById("on").textContent=d.online.length+" online: "+(d.online.join(", ")||"nobody");
+const l=document.getElementById("log");const stick=innerHeight+scrollY>=document.body.scrollHeight-40;l.innerHTML="";
+for(const m of d.messages){const e=document.createElement("div");e.className="m";const t=document.createElement("span");t.className="t";t.textContent=new Date(m.t).toLocaleTimeString();
+const n=document.createElement("span");n.className="n";n.textContent=m.n+": ";e.append(t,n,document.createTextNode(m.text));l.append(e)}
+if(stick)scrollTo(0,document.body.scrollHeight)}catch(e){}}
+tick();setInterval(tick,3000);
+</script>`;
+
 const server = http.createServer((req, res) => {
   if (req.url === "/" || req.url === "/health") {
     res.writeHead(200, { "content-type": "text/plain" });
     return res.end("risk relay ok\n");
+  }
+  if (req.url.startsWith("/view")) {
+    const u = new URL(req.url, "http://x");
+    if (!VIEW_KEY || u.searchParams.get("key") !== VIEW_KEY) {
+      res.writeHead(403);
+      return res.end("forbidden");
+    }
+    if (u.pathname === "/view/data") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return res.end(JSON.stringify(viewData()));
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(VIEW_HTML);
   }
   const p = parseUrl(req);
   if (!p) {
@@ -214,3 +263,10 @@ server.on("upgrade", (req, sock) => {
 });
 
 server.listen(PORT, () => console.log("risk relay listening on " + PORT));
+
+// keep a free Render instance awake: ping our own public address every 10 minutes
+if (process.env.RENDER_EXTERNAL_URL) {
+  setInterval(() => {
+    fetch(process.env.RENDER_EXTERNAL_URL + "/health").catch(() => {});
+  }, 10 * 60 * 1000);
+}
