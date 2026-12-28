@@ -143,6 +143,46 @@ function parseUrl(req) {
 }
 
 
+// ---- usage log: the script posts here, the server forwards it to YOUR discord webhook ----
+// set DISCORD_WEBHOOK in the environment. the webhook link never goes inside the script.
+const seenUse = new Map(); // userId -> last time logged
+function clip(v, n) {
+  return String(v === undefined || v === null || v === "" ? "unknown" : v).slice(0, n);
+}
+function handleLog(body) {
+  const hook = process.env.DISCORD_WEBHOOK;
+  if (!hook) return;
+  let d;
+  try { d = JSON.parse(body); } catch (e) { return; }
+  if (!d || !d.uid) return;
+  const key = String(d.uid);
+  if (Date.now() - (seenUse.get(key) || 0) < 30 * 60 * 1000) return; // one log per user per 30 minutes
+  seenUse.set(key, Date.now());
+  const fields = [
+    ["Roblox user", clip(d.name, 40) + " (" + clip(d.display, 40) + ")"],
+    ["Roblox ID", clip(d.uid, 20)],
+    ["Country", clip(d.country, 10)],
+    ["HWID", clip(d.hwid, 100)],
+    ["Discord user", clip(d.dname, 60)],
+    ["Discord ID", clip(d.did, 30)],
+    ["Executor", clip(d.exec, 40)],
+    ["Game", clip(d.place, 20)],
+  ].map(([name, value]) => ({ name, value: "`" + value.replace(/`/g, "'") + "`", inline: true }));
+  fetch(hook, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      username: "risk usage",
+      allowed_mentions: { parse: [] },
+      embeds: [{ title: "risk purple used", color: 0x8a3ffc, fields, timestamp: new Date().toISOString() }],
+    }),
+  }).catch(() => {});
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, t] of seenUse) if (now - t > 3600000) seenUse.delete(k);
+}, 600000);
+
 // ---- private viewer: open /view?key=YOUR_VIEW_KEY in a browser ----
 const VIEW_KEY = process.env.VIEW_KEY || "";
 function viewData() {
@@ -184,6 +224,24 @@ const server = http.createServer((req, res) => {
   if (req.url === "/" || req.url === "/health") {
     res.writeHead(200, { "content-type": "text/plain" });
     return res.end("risk relay ok\n");
+  }
+  if (req.method === "POST" && req.url === "/log") {
+    if (limited(clientIp(req))) {
+      res.writeHead(429);
+      return res.end();
+    }
+    const chunks = [];
+    let size = 0;
+    req.on("data", (d) => {
+      size += d.length;
+      if (size <= 2048) chunks.push(d);
+    });
+    req.on("end", () => {
+      if (size <= 2048) handleLog(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(200);
+      res.end("ok");
+    });
+    return;
   }
   if (req.url.startsWith("/view")) {
     const u = new URL(req.url, "http://x");
