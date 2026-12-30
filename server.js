@@ -155,7 +155,8 @@ function handleLog(body) {
   let d;
   try { d = JSON.parse(body); } catch (e) { return; }
   if (!d || !d.uid) return;
-  const key = String(d.uid);
+  const red = d.v === "red";
+  const key = (red ? "r" : "p") + String(d.uid);
   if (Date.now() - (seenUse.get(key) || 0) < 30 * 60 * 1000) return; // one log per user per 30 minutes
   seenUse.set(key, Date.now());
   const fields = [
@@ -174,7 +175,7 @@ function handleLog(body) {
     body: JSON.stringify({
       username: "risk usage",
       allowed_mentions: { parse: [] },
-      embeds: [{ title: "risk purple used", color: 0x8a3ffc, fields, timestamp: new Date().toISOString() }],
+      embeds: [{ title: red ? "risk red used" : "risk purple used", color: red ? 0xe0202a : 0x8a3ffc, fields, timestamp: new Date().toISOString() }],
     }),
   }).catch(() => {});
 }
