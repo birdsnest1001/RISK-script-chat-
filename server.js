@@ -244,6 +244,70 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+  if (req.url.startsWith("/changes")) {
+    const u = new URL(req.url, "http://x");
+    const CKEY = process.env.CHANGELOG_KEY || "";
+    if (!CKEY || u.searchParams.get("key") !== CKEY) {
+      res.writeHead(403);
+      return res.end("forbidden");
+    }
+    if (u.pathname === "/changes/post" && req.method === "POST") {
+      if (limited(clientIp(req))) {
+        res.writeHead(429);
+        return res.end();
+      }
+      const chunks = [];
+      let size = 0;
+      req.on("data", (d) => {
+        size += d.length;
+        if (size <= 16384) chunks.push(d);
+      });
+      req.on("end", async () => {
+        let d;
+        try { d = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch (e) { d = null; }
+        const hook = process.env.CHANGELOG_WEBHOOK || process.env.DISCORD_WEBHOOK;
+        if (!d || !hook || size > 16384) {
+          res.writeHead(400);
+          return res.end(hook ? "bad request" : "no webhook set");
+        }
+        const lines = (t) => String(t || "").split("\n").map((x) => x.trim()).filter(Boolean).map((x) => "\u2022 " + x.replace(/^[-*\u2022]\s*/, "")).join("\n").slice(0, 3800);
+        const embeds = [];
+        const title = clip(d.title, 80);
+        if (d.purple && String(d.purple).trim()) embeds.push({ title: "risk purple  |  " + title, description: lines(d.purple), color: 0x8a3ffc, timestamp: new Date().toISOString() });
+        if (d.red && String(d.red).trim()) embeds.push({ title: "risk red  |  " + title, description: lines(d.red), color: 0xe0202a, timestamp: new Date().toISOString() });
+        if (!embeds.length) {
+          res.writeHead(400);
+          return res.end("nothing to post");
+        }
+        try {
+          const r = await fetch(hook, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ username: "risk changelog", allowed_mentions: { parse: [] }, embeds }),
+          });
+          res.writeHead(r.ok ? 200 : 502);
+          res.end(r.ok ? "posted" : "discord refused it");
+        } catch (e) {
+          res.writeHead(502);
+          res.end("failed");
+        }
+      });
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>risk changelog</title>
+<body style="font:15px system-ui;background:#0d0b14;color:#e8e3f5;max-width:640px;margin:24px auto;padding:0 16px">
+<h2>risk changelog</h2>
+<p style="color:#9a90b8">write a few changes, one per line, then post them all at once. leave a box empty to skip that script.</p>
+<input id=t placeholder="title, e.g. update 12" style="width:100%;padding:8px;margin:6px 0;background:#181326;color:#fff;border:1px solid #3a2f5c">
+<textarea id=p rows=8 placeholder="purple changes" style="width:100%;padding:8px;margin:6px 0;background:#181326;color:#fff;border:1px solid #3a2f5c"></textarea>
+<textarea id=r rows=5 placeholder="red changes" style="width:100%;padding:8px;margin:6px 0;background:#181326;color:#fff;border:1px solid #3a2f5c"></textarea>
+<button id=b style="padding:10px 18px;background:#8a3ffc;color:#fff;border:0;cursor:pointer">post to discord</button> <span id=m></span>
+<script>
+const key=new URLSearchParams(location.search).get("key");
+b.onclick=async()=>{m.textContent="...";const x=await fetch("/changes/post?key="+encodeURIComponent(key),{method:"POST",body:JSON.stringify({title:t.value||"update",purple:p.value,red:r.value})});m.textContent=await x.text();if(x.ok){p.value="";r.value="";t.value=""}};
+</script>`);
+  }
   if (req.url.startsWith("/view")) {
     const u = new URL(req.url, "http://x");
     if (!VIEW_KEY || u.searchParams.get("key") !== VIEW_KEY) {
